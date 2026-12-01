@@ -17,16 +17,34 @@ router.get('/summary', optionalAuth, async (req, res, next) => {
       '90d': 90 * 24 * 60 * 60 * 1000,
     };
     const duration = msMap[range] || msMap['24h'];
-    const fromDate = new Date(Date.now() - duration);
+    let fromDate = range === 'all' ? null : new Date(Date.now() - duration);
 
-    const matchStage = { createdAt: { $gte: fromDate } };
+    const deviceFilter = {};
     if (deviceId && deviceId !== 'all') {
-      matchStage.deviceId = deviceId.trim();
+      deviceFilter.deviceId = deviceId.trim();
     } else if (req.user && req.user.role !== 'admin') {
       const userDevices = await Device.find({ $or: [{ userId: req.user._id }, { userId: null }] }).select('deviceId');
       if (userDevices.length > 0) {
-        matchStage.deviceId = { $in: userDevices.map((d) => d.deviceId) };
+        deviceFilter.deviceId = { $in: userDevices.map((d) => d.deviceId) };
       }
+    }
+
+    let isStandbyAnchored = false;
+    if (fromDate) {
+      const countInWindow = await Reading.countDocuments({ ...deviceFilter, createdAt: { $gte: fromDate } });
+      if (countInWindow === 0) {
+        // Hardware in standby: anchor observation window to most recent operational telemetry
+        const latestDoc = await Reading.findOne(deviceFilter).sort({ createdAt: -1 });
+        if (latestDoc && latestDoc.createdAt) {
+          isStandbyAnchored = true;
+          fromDate = new Date(latestDoc.createdAt.getTime() - duration);
+        }
+      }
+    }
+
+    const matchStage = { ...deviceFilter };
+    if (fromDate) {
+      matchStage.createdAt = { $gte: fromDate };
     }
 
     const [stats] = await Reading.aggregate([
@@ -144,6 +162,7 @@ router.get('/summary', optionalAuth, async (req, res, next) => {
       complianceRate,
       compliantReadings: compliantCount,
       nonCompliantReadings: totalReadings - compliantCount,
+      isStandbyAnchored,
       totalAlerts: alertCount,
       breakdown,
       exceedances,
@@ -180,7 +199,16 @@ router.get('/csv', optionalAuth, async (req, res, next) => {
       '90d': 90 * 24 * 60 * 60 * 1000,
     };
     if (range && msMap[range]) {
-      filter.createdAt = { $gte: new Date(Date.now() - msMap[range]) };
+      const csvFrom = new Date(Date.now() - msMap[range]);
+      const activeCount = await Reading.countDocuments({ ...filter, createdAt: { $gte: csvFrom } });
+      if (activeCount === 0) {
+        const latestDoc = await Reading.findOne(filter).sort({ createdAt: -1 });
+        if (latestDoc && latestDoc.createdAt) {
+          filter.createdAt = { $gte: new Date(latestDoc.createdAt.getTime() - msMap[range]) };
+        }
+      } else {
+        filter.createdAt = { $gte: csvFrom };
+      }
     }
 
     const readings = await Reading.find(filter)
@@ -222,7 +250,16 @@ router.get('/json', optionalAuth, async (req, res, next) => {
       '90d': 90 * 24 * 60 * 60 * 1000,
     };
     if (range && msMap[range]) {
-      filter.createdAt = { $gte: new Date(Date.now() - msMap[range]) };
+      const csvFrom = new Date(Date.now() - msMap[range]);
+      const activeCount = await Reading.countDocuments({ ...filter, createdAt: { $gte: csvFrom } });
+      if (activeCount === 0) {
+        const latestDoc = await Reading.findOne(filter).sort({ createdAt: -1 });
+        if (latestDoc && latestDoc.createdAt) {
+          filter.createdAt = { $gte: new Date(latestDoc.createdAt.getTime() - msMap[range]) };
+        }
+      } else {
+        filter.createdAt = { $gte: csvFrom };
+      }
     }
 
     const readings = await Reading.find(filter)
